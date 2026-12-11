@@ -613,8 +613,11 @@ class NemotronHAttnLikeDecoderLayer(nn.Module):
         *,
         hidden_states,
         forward_batch: ForwardBatch,
+        monitor_capture=None,
     ):
-        hidden_states = self.boundary.prepare(hidden_states, forward_batch)
+        hidden_states = self.boundary.prepare(
+            hidden_states, forward_batch, monitor_capture=monitor_capture
+        )
         if forward_batch.forward_mode.is_idle():
             return hidden_states
 
@@ -888,20 +891,31 @@ class NemotronHModel(nn.Module):
             consumer=self.aux_hidden_state_consumer,
         )
         for i in range(self.start_layer, self.end_layer):
-            capture = aux_hidden_states.layer_callback(i)
-            if capture is not None:
-                hidden_states, snapshot = self.layers[i].boundary.capture_output(
-                    hidden_states, forward_batch
-                )
-                capture(snapshot, owned=True)
             layer = self.layers[i]
             if not isinstance(layer, Layers):
                 raise ValueError(f"Unknown layer type: {type(layer)}")
-            with get_global_expert_distribution_recorder().with_current_layer(i):
-                hidden_states = layer.forward(
-                    hidden_states=hidden_states,
-                    forward_batch=forward_batch,
+            capture = aux_hidden_states.layer_callback(i)
+            capture_at_entry = (
+                capture is not None
+                and i not in self.layers_to_capture
+                and isinstance(layer, NemotronHAttnLikeDecoderLayer)
+            )
+            if capture is not None and not capture_at_entry:
+                hidden_states, snapshot = layer.boundary.capture_output(
+                    hidden_states, forward_batch
                 )
+                capture(snapshot, owned=True)
+            with get_global_expert_distribution_recorder().with_current_layer(i):
+                if capture_at_entry:
+                    hidden_states = layer.forward(
+                        hidden_states=hidden_states,
+                        forward_batch=forward_batch,
+                        monitor_capture=capture,
+                    )
+                else:
+                    hidden_states = layer.forward(
+                        hidden_states=hidden_states, forward_batch=forward_batch
+                    )
 
         if not self.pp_group.is_last_rank:
             return residual_batch.to_pp(hidden_states, forward_batch)

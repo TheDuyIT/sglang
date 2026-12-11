@@ -1,7 +1,7 @@
 import unittest
 from contextlib import contextmanager
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 from torch import nn
@@ -88,11 +88,11 @@ class TestNemotronAuxCapture(CustomTestCase):
                     self._check(pattern, dp_enabled, tp)
 
     @contextmanager
-    def _parallel_context(self, dp_enabled, tp):
+    def _parallel_context(self, dp_enabled, tp, *, flashinfer=False):
         def reduce_in_place(x):
             return x.mul_(tp)
 
-        group = SimpleNamespace(all_reduce=reduce_in_place)
+        group = SimpleNamespace(all_reduce=Mock(side_effect=reduce_in_place))
         with (
             get_context().override_server_args(tp_size=tp),
             get_flags().dp.override(enabled=dp_enabled),
@@ -117,10 +117,10 @@ class TestNemotronAuxCapture(CustomTestCase):
                 moe_dp_size=1,
             ),
             patch_communicator("get_moe_cp_size", return_value=1),
-            patch_communicator("flashinfer_ar_fusion_applies", return_value=False),
+            patch_communicator("flashinfer_ar_fusion_applies", return_value=flashinfer),
             patch_communicator("aiter_ar_fusion_applies", return_value=False),
         ):
-            yield
+            yield group
 
     def _check(self, pattern, dp_enabled, tp):
         batch = SimpleNamespace(
@@ -181,6 +181,67 @@ class TestNemotronAuxCapture(CustomTestCase):
         torch.testing.assert_close(draft, layer_input)
         torch.testing.assert_close(scores[1], layer_input[[1, 4], 0])
         probe.finish.assert_called_once_with(5)
+
+    def test_monitor_only_capture_preserves_carried_fusion(self):
+        inputs = torch.tensor([[0.3, -0.5, 0.7, 1.1], [-0.4, 0.9, 0.2, -0.6]])
+        fused = Mock()
+
+        def fused_norm(_norm, partial, residual, *, use_attn_tp_group):
+            fused(use_attn_tp_group)
+            complete = residual + partial * 2
+            return _rms(complete), complete
+
+        def forward(instance):
+            batch = SimpleNamespace(
+                input_ids=torch.zeros(2, dtype=torch.long),
+                forward_mode=ForwardMode.DECODE,
+                global_num_token_non_padded_cpu=2,
+            )
+            return instance(
+                batch.input_ids, torch.arange(2), batch, inputs_embeds=inputs.clone()
+            )
+
+        for flashinfer in (True, False):
+            with (
+                self.subTest(flashinfer=flashinfer),
+                self._parallel_context(
+                    dp_enabled=False, tp=2, flashinfer=flashinfer
+                ) as group,
+                patch.object(
+                    _Norm, "forward_with_allreduce_fusion", fused_norm, create=True
+                ),
+            ):
+                fused.reset_mock()
+                baseline = forward(_build("**", 2, False))
+                self.assertEqual(fused.call_count, int(flashinfer))
+                standalone_reductions = group.all_reduce.call_count
+                fused.reset_mock()
+                group.all_reduce.reset_mock()
+
+                wrapper = model.NemotronHForCausalLM.__new__(model.NemotronHForCausalLM)
+                nn.Module.__init__(wrapper)
+                wrapper.model = _build("**", 2, False)
+                snapshots = []
+                probe = SimpleNamespace(
+                    capture_layers={1},
+                    capture=lambda layer, hidden: snapshots.append(
+                        (layer, hidden.clone())
+                    ),
+                    finish=Mock(),
+                )
+                wrapper.set_aux_hidden_state_consumer(probe)
+                actual = forward(wrapper.model)
+
+                self.assertEqual(
+                    fused.call_count,
+                    int(flashinfer),
+                    "Monitor-only capture bypassed carried all-reduce fusion",
+                )
+                self.assertEqual(group.all_reduce.call_count, standalone_reductions)
+                torch.testing.assert_close(actual, baseline)
+                self.assertEqual([layer for layer, _ in snapshots], [1])
+                torch.testing.assert_close(snapshots[0][1], inputs + 0.5 * _rms(inputs))
+                probe.finish.assert_called_once_with(2)
 
 
 if __name__ == "__main__":

@@ -33,6 +33,7 @@ from sglang.srt.layers.layer_boundary.contracts import (
 )
 from sglang.srt.layers.layer_boundary.layout import SumGroup, TokenAxis
 from sglang.srt.layers.layer_boundary.ops import sum_output
+from sglang.srt.layers.layer_boundary.output import UnreducedOutput
 from sglang.srt.layers.layer_boundary.prepare import reads_quantized
 from sglang.srt.layers.layer_boundary.residual import bind_update
 from sglang.srt.layers.layer_boundary.residual.access import buffer, from_pp
@@ -181,8 +182,10 @@ class StageBoundary:
                 reads_quantized holds for the batch, and only a request: a
                 fusion that completes the sum with the read returns the bf16
                 input, so the consumer must take either), and the attention-only
-                post_residual_addition, capture_gathered and capture. capture is a callback on
-                the producer's rows; capture_gathered is a collector on the
+                post_residual_addition, capture_gathered, capture and monitor_capture.
+                capture is a callback on the producer's rows. monitor_capture
+                prefers the residual produced by normal entry for a same-row
+                carried reduction. capture_gathered is a collector on the
                 attention's compute-input rows. A capture callback is
                 called as capture(value, owned=bool): owned=True means
                 value is fresh storage it may keep, and owned=False means it
@@ -439,15 +442,31 @@ class StageBoundary:
         quant_format: str = "",
         capture: Optional[Callable] = None,
         read_context=None,
+        monitor_capture: Optional[Callable] = None,
     ):
-        # Aux consumers need a materialized output before the input norm.
-        # Complete communication here, preserving the existing add+norm kernel
-        # and its FP32 accumulation. Its residual result also supplies capture.
+        capture_from_entry = False
+        if monitor_capture is not None:
+            owed = stream.pending.owed if stream.pending is not None else None
+            capture_from_entry = (
+                isinstance(owed, UnreducedOutput)
+                and owed.reduce_to_dp_local is None
+                and post_residual_addition is None
+            )
+            if capture_from_entry:
+                # Keep the carry intact so normal entry can fuse its reduction.
+                capture = monitor_capture
+            else:
+                hidden_states, snapshot = self.capture_output(
+                    hidden_states, forward_batch
+                )
+                monitor_capture(snapshot, owned=True)
+
         capture_before_read = capture is not None and (
             (stream.residual is None and stream.pending is None)
             or post_residual_addition is not None
         )
-        if capture is not None:
+        if capture is not None and not capture_from_entry:
+            # Preserve the existing add+norm accumulation for ordinary captures.
             hidden_states = stream.complete(hidden_states)
             if capture_before_read:
                 # Embeddings precede enter; HF deepstack capture precedes the

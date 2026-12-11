@@ -201,6 +201,41 @@ class TestLinearMonitor(CustomTestCase):
         self.assertTrue(step.out_valid[:-1].all())
         self.assertFalse(step.out_valid[-1])
 
+    def test_standardization_rounds_folded_scale_before_projection(self):
+        tap = TapSpec(
+            "layer.1.input", 1, "layer_input", "residual", (1,), torch.bfloat16
+        )
+        self.config.update(
+            tap_ids=[tap.tap_id],
+            outputs=[{"name": "score", "score_type": "logit"}],
+            weights_sha256=None,
+        )
+        mean = torch.tensor([0.0])
+        scale = torch.tensor([0.1])
+        weight = torch.tensor([[12345.0]])
+        bias = torch.tensor([-3703.5])
+        save_file(
+            {
+                "layers.1.weight": weight,
+                "layers.1.mean": mean,
+                "layers.1.scale": scale,
+                "bias": bias,
+            },
+            self.path / "model.safetensors",
+        )
+        monitor = self.load()
+        monitor.allocate(MonitorAllocation(1, torch.device("cpu"), {tap.tap_id: tap}))
+        hidden = torch.tensor([[3.0]], dtype=torch.bfloat16)
+        valid = torch.ones(1, dtype=torch.bool)
+        step = MonitorStep(valid, torch.empty(1, 1), torch.zeros_like(valid))
+        monitor.on_tap(tap.tap_id, hidden)
+        monitor.run(step)
+
+        direct = ((hidden.float() - mean) * scale) @ weight.T + bias
+        self.assertEqual(direct.item(), 2**-12)
+        self.assertEqual(step.out.item(), 0.0)
+        self.assertTrue(step.out_valid.item())
+
     def test_invalid_artifact_contract(self):
         cases = (
             ("format_version", 2),

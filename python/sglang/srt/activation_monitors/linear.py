@@ -7,7 +7,10 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from sglang_activation_monitor_core.linear import LinearProjection
+from sglang_activation_monitor_core.linear import (
+    LinearProjection,
+    linear_scorer_version,
+)
 from sglang_activation_monitor_core.schemas import LinearCheckpoint as LinearCheckpoint
 from sglang_activation_monitor_core.schemas import RMSNormalization as RMSNormalization
 
@@ -31,7 +34,7 @@ class LinearMonitor(LinearProjection, ActivationMonitor):
         self.name = name
         self.identity = MonitorIdentity(
             implementation=f"{__name__}.LinearMonitor",
-            implementation_version="1",
+            implementation_version=linear_scorer_version(config),
             weights_digest=digest,
             config_digest=config_digest,
             model=config.base_model,

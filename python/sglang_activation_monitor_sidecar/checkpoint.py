@@ -15,7 +15,10 @@ from sglang_activation_monitor_core.checkpoint import (
     mlp_tensor_shapes,
     validate_tensors,
 )
-from sglang_activation_monitor_core.linear import LinearProjection
+from sglang_activation_monitor_core.linear import (
+    LinearProjection,
+    linear_scorer_version,
+)
 from sglang_activation_monitor_core.schemas import (
     LinearCheckpoint,
 )
@@ -139,10 +142,13 @@ class LoadedCheckpoint:
 
     @property
     def compatibility_id(self) -> str:
-        # Include the precision policy and all trained semantics, not file paths.
-        return hashlib.sha256(
-            f"sidecar-probe-v1:{self.config_digest}:{self.weights_digest}".encode()
-        ).hexdigest()
+        identity = f"sidecar-probe-v1:{self.config_digest}:{self.weights_digest}"
+        if isinstance(self.config, LinearCheckpoint):
+            version = linear_scorer_version(self.config)
+            if version != "1":
+                # Retain legacy cache keys for projections with the original arithmetic.
+                identity += f":linear-scorer-v{version}"
+        return hashlib.sha256(identity.encode()).hexdigest()
 
 
 def load_checkpoint(path: str | Path) -> LoadedCheckpoint:

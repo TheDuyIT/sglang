@@ -127,6 +127,50 @@ def make_linear_checkpoint(path, normalization="none", widths=(5,), bias=True):
 
 
 class TestPortableFeatures(unittest.TestCase):
+    def test_linear_projection_versions_only_changed_arithmetic(self):
+        for normalization, version in (
+            ("none", "1"),
+            ("rms_norm", "1"),
+            ("per_tap_standardization", "2"),
+        ):
+            with (
+                self.subTest(normalization=normalization),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                path = Path(directory)
+                make_linear_checkpoint(path, normalization)
+                native = LinearMonitor("linear", path)
+                projector = FeatureProjector(path)
+                checkpoint = projector.checkpoint
+                payload = (
+                    f"sidecar-probe-v1:{checkpoint.config_digest}:"
+                    f"{checkpoint.weights_digest}"
+                )
+                if version == "2":
+                    payload += ":linear-scorer-v2"
+                self.assertEqual(native.identity.implementation_version, version)
+                self.assertEqual(
+                    projector.compatibility_id,
+                    hashlib.sha256(payload.encode()).hexdigest(),
+                )
+
+        for make in (make_mlp_checkpoint, make_checkpoint):
+            with (
+                self.subTest(checkpoint=make.__name__),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                path = Path(directory)
+                make(path)
+                checkpoint = load_checkpoint(path)
+                payload = (
+                    f"sidecar-probe-v1:{checkpoint.config_digest}:"
+                    f"{checkpoint.weights_digest}"
+                )
+                self.assertEqual(
+                    checkpoint.compatibility_id,
+                    hashlib.sha256(payload.encode()).hexdigest(),
+                )
+
     def test_linear_exports_native_scores_with_original_checkpoint(self):
         for normalization, widths in product(
             ("none", "per_tap_standardization", "rms_norm"), ((5,), (5, 6))

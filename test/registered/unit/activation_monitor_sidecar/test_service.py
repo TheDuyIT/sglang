@@ -21,9 +21,10 @@ from sglang_activation_monitor_sidecar.contract import (
     encoder,
 )
 from sglang_activation_monitor_sidecar.delivery import Scores
+from sglang_activation_monitor_sidecar.features import FeatureProjector
 from sglang_activation_monitor_sidecar.service import Sidecar, create_app
 from sglang_activation_monitor_sidecar.store import PrefixStore
-from test_features import make_checkpoint, make_mlp_checkpoint
+from test_features import make_checkpoint, make_linear_checkpoint, make_mlp_checkpoint
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -1642,6 +1643,59 @@ def test_incompatible_feature_segments_fail_only_the_affected_request(service):
     assert service.result("bad")["status"] == "unavailable"
     assert scores(service, "good") == [[6.0], [10.0]]
     assert service.errors == 1
+
+
+def test_standardized_linear_rejects_legacy_projection_identity(tmp_path):
+    from sglang_activation_monitor_sidecar.scorers import build_scorer
+
+    make_linear_checkpoint(tmp_path, "per_tap_standardization")
+    projector = FeatureProjector(tmp_path)
+    checkpoint = projector.checkpoint
+    legacy_payload = (
+        f"sidecar-probe-v1:{checkpoint.config_digest}:{checkpoint.weights_digest}"
+    )
+    legacy_id = hashlib.sha256(legacy_payload.encode()).hexdigest()
+    current_id = projector.compatibility_id
+    service = Sidecar({"probe": build_scorer(tmp_path)})
+
+    for key, compatibility_id in (
+        ("legacy", legacy_id),
+        ("current", current_id),
+        ("legacy_rows", current_id),
+    ):
+        send(
+            service,
+            RequestStart(
+                key,
+                key,
+                None,
+                "aggregated",
+                (),
+                0,
+                (compatibility_id,),
+                "model",
+                1,
+                "w",
+            ),
+        )
+
+    assert service.result("legacy")["reason"] == "incompatible_monitors", (
+        "Legacy standardized Linear producer was admitted"
+    )
+    assert service.resolve("legacy").root != service.resolve("current").root
+
+    data = torch.tensor([[0.5, 0.75]]).numpy().tobytes()
+    for key, compatibility_id in (
+        ("current", current_id),
+        ("legacy_rows", legacy_id),
+    ):
+        feature = FeatureArray("probe", compatibility_id, "float32", (1, 2), data)
+        send(service, Rows(key, 0, (123,), (feature,), time.time(), "w"))
+
+    finish(service, 1, key="current", producer="w")
+    assert service.result("current")["status"] == "completed"
+    assert scores(service, "current") == [[0.5, 0.75]]
+    assert service.result("legacy_rows")["status"] == "unavailable"
 
 
 def input_start(service, key="r", prefix=(), source=None, enabled=True, **kwargs):

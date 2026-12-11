@@ -10,6 +10,13 @@ from sglang_activation_monitor_core.schemas import LinearCheckpoint, RMSNormaliz
 _CHUNK_ROWS = 1024
 
 
+def linear_scorer_version(config: LinearCheckpoint) -> str:
+    """Identify the implemented projection arithmetic."""
+    if config.normalization.get("type") == "per_tap_standardization":
+        return "2"
+    return "1"
+
+
 class LinearProjection:
     """Capture per-tap projections and sum them in checkpoint-declared order."""
 
